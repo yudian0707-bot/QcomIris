@@ -132,6 +132,8 @@ static u32 iris_enc_bitstream_buffer_size(struct iris_inst *inst)
         bitstream_size = (bitstream_size >> 2);
     if ((!frame_rc || bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ) && bitstream_size < yuv_size)
         bitstream_size = (bitstream_size << 1);
+    if (inst->fmt_src && inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010)
+        bitstream_size += bitstream_size >> 2;
     return ALIGN(bitstream_size, 4096);
 }
 
@@ -150,10 +152,49 @@ int iris_get_buffer_size(struct iris_inst *inst, enum iris_buffer_type buffer_ty
         }
     }
     switch (buffer_type) {
-    case BUF_INPUT: return (int)iris_yuv_buffer_size_nv12(inst);
+    case BUF_INPUT:
+        return (int)(inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 ? iris_yuv_buffer_size_p010(inst)
+                                                                               : iris_yuv_buffer_size_nv12(inst));
     case BUF_OUTPUT: return (int)iris_enc_bitstream_buffer_size(inst);
     default: return 0;
     }
+}
+
+/* Exact 10-bit deltas matching mainline iris_vpu_buffer.c (which hardcodes is_ten_bit=0 for encoder). */
+static u32 enc_line_ten_bit_delta(u32 w, u32 h, u32 num_vpp_pipes)
+{
+    const u32 wc = ALIGN(w, 32), hc = ALIGN(h, 32);
+    const u32 p = num_vpp_pipes ? num_vpp_pipes : 4u;
+    const u32 data10 = ALIGN(10u * wc + 1024u, 256u) + ALIGN((10u * wc + 1024u) >> 1, 256u) * 2u;
+    const u32 data8 = ALIGN(8u * wc + 1024u, 256u) + ALIGN((8u * wc + 1024u) >> 1, 256u) * 2u;
+    const u32 pipe_align = 256u << (p - 1u);
+    const u32 lrecon10 = ALIGN(4u * hc + 256u, pipe_align);
+    const u32 lrecon8 = ALIGN(2u * hc + 256u, pipe_align);
+    const u32 lmy10 = ALIGN(256u + 64u * (hc / 32u), 256u) * p;
+    const u32 lmy8 = ALIGN(256u + 64u * (hc / 64u), 256u) * p;
+    const u32 lmuv10 = ALIGN(256u + 64u * (hc / 16u), 256u) * p;
+    const u32 lmuv8 = ALIGN(256u + 64u * (hc / 32u), 256u) * p;
+    const u32 rpix10 = ALIGN(3u * wc, 256u);
+    const u32 rpix8 = ALIGN(2u * wc, 256u);
+    return (data10 > data8 ? data10 - data8 : 0u) +
+           (lrecon10 > lrecon8 ? lrecon10 - lrecon8 : 0u) +
+           (lmy10 > lmy8 ? lmy10 - lmy8 : 0u) +
+           (lmuv10 > lmuv8 ? lmuv10 - lmuv8 : 0u) +
+           (rpix10 > rpix8 ? rpix10 - rpix8 : 0u);
+}
+
+static u32 enc_scratch2_ten_bit_size(u32 w, u32 h, u32 num_ref)
+{
+    const u32 ref_h = ALIGN(h, 32u);
+    const u32 ref_luma_bytes = ((w + 191u) / 192u) * 192u;
+    const u32 ref_stride = ALIGN(4u * (ref_luma_bytes / 3u), 128u);
+    const u32 luma = ALIGN(ref_h * ref_stride, PIXELS_4K);
+    const u32 chroma_h = ALIGN((h + 1u) >> 1, 32u);
+    const u32 chroma = ALIGN(ref_stride * chroma_h, PIXELS_4K);
+    const u32 meta_stride = ALIGN(DIV_ROUND_UP(w, 48u), 64u);
+    const u32 meta_h = ALIGN(DIV_ROUND_UP(h, 4u), 16u);
+    const u32 meta = ALIGN(meta_stride * meta_h, PIXELS_4K);
+    return (luma + chroma + 2u * meta) * (num_ref + 3u) + PIXELS_4K;
 }
 
 struct view {
@@ -181,7 +222,7 @@ static void view(struct view *v, const struct qcom_iris_buffer_query *q)
     v->dst.fmt.pix_mp.width = q->dst_width;
     v->dst.fmt.pix_mp.height = q->dst_height;
     if (q->encoder) {
-        v->src.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+        v->src.fmt.pix_mp.pixelformat = (q->codec == QcomIrisCodecHevc && q->ten_bit) ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
         v->dst.fmt.pix_mp.pixelformat = v->inst.codec;
     } else {
         v->src.fmt.pix_mp.pixelformat = v->inst.codec;
@@ -217,6 +258,19 @@ uint32_t qcom_iris_buffer_size(const struct qcom_iris_buffer_query *q, enum qcom
      * the start command with HFI_ERROR_INSUFFICIENT_RESOURCES (run118). Every other decoder size of the pinned formulas is at
      * least what that firmware's own driver gives it. */
     if (!q->encoder && q->codec == QcomIrisCodecHevc && type == QcomIrisBufPersist) size = ALIGN(size + NUM_HW_PIC_BUF * 768, DMA_ALIGNMENT);
+    if (q->encoder && q->codec == QcomIrisCodecHevc && q->ten_bit) {
+        const u32 w = ALIGN(q->crop_width ? q->crop_width : q->dst_width, 32u);
+        const u32 h = ALIGN(q->crop_height ? q->crop_height : q->dst_height, 32u);
+        if (type == QcomIrisBufNonComv) {
+            size = ALIGN(size + 8192u, DMA_ALIGNMENT); /* HDR10_LUT_TBL_SIZE */
+        } else if (type == QcomIrisBufLine) {
+            size = ALIGN(size + enc_line_ten_bit_delta(w, h, q->num_vpp_pipe), DMA_ALIGNMENT);
+        } else if (type == QcomIrisBufScratch2) {
+            const u32 num_ref = (q->b_frames ? 2u : 1u) + q->ltr_count + (q->layer_count > 1u ? 1u : 0u);
+            const u32 ten_size = enc_scratch2_ten_bit_size(w, h, num_ref);
+            if (ten_size > size) size = ten_size;
+        }
+    }
     return size;
 }
 

@@ -1312,8 +1312,8 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
     /* Request AllowFrameReordering=true (and integer 1): must still force B-frames=0 to preserve invalid-DTS contract. */
     sendEsetBool("AllowFrameReordering", true);
     sendEsetInt("AllowFrameReordering", 1);
-    /* Request HEVC_Main10_AutoLevel on HEVC: must clamp to HEVC_Main (0) while encoder input is 8-bit NV12. */
-    sendEsetStr("ProfileLevel", isHevc ? "HEVC_Main10_AutoLevel" : "H264_High_AutoLevel");
+    /* Test HEVC_Main_AutoLevel (8-bit NV12 start) on HEVC; dedicated testVtHevcMain10Encode tests HEVC_Main10 P010. */
+    sendEsetStr("ProfileLevel", isHevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel");
 
     /* esta */
     {
@@ -1328,11 +1328,17 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         GuestMsg rep = g.waitReply(cc("esta"), req);
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
         CHECK(g.epbaCount == 1);
-        /* Verify Epba advertises BOTH '420v' (875704438) and '420f' (875704422) pixel formats. */
+        /* Verify Epba advertises '420v' and '420f' (and 'x420'/'xf20' for HEVC). */
         const uint8_t fmt420v[9] = {0x13, 0, 0, 0, 0, '4', '2', '0', 'v'};
         const uint8_t fmt420f[9] = {0x13, 0, 0, 0, 0, '4', '2', '0', 'f'};
         CHECK(containsBytes(g.lastEpbaRaw, fmt420v, sizeof fmt420v));
         CHECK(containsBytes(g.lastEpbaRaw, fmt420f, sizeof fmt420f));
+        if (isHevc) {
+            const uint8_t fmtx420[9] = {0x13, 0, 0, 0, 0, 'x', '4', '2', '0'};
+            const uint8_t fmtxf20[9] = {0x13, 0, 0, 0, 0, 'x', 'f', '2', '0'};
+            CHECK(containsBytes(g.lastEpbaRaw, fmtx420, sizeof fmtx420));
+            CHECK(containsBytes(g.lastEpbaRaw, fmtxf20, sizeof fmtxf20));
+        }
     }
 
     /* Check firmware got aligned stride/scanline + bitrate/GOP/fps/clamped-profile/B-frames=0/default limited color range */
@@ -1465,8 +1471,8 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         IOLockUnlock(&gDeviceLock);
     }
 
-    /* Unexpected 10-bit 'x420' surface must be rejected cleanly (-12902), released (refCount==0), and never fed to VPU! */
-    {
+    /* On H.264, 10-bit 'x420' surface must be rejected cleanly (-12902), released (refCount==0), and never fed to VPU. */
+    if (!isHevc) {
         createSurface(501, cc("x420"), w, h, false);
         uint32_t encodedBefore = 0;
         IOLockLock(&gDeviceLock);

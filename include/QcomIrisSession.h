@@ -123,7 +123,7 @@ struct qcom_iris_session {
     enum qcom_iris_session_state state;
     uint32_t sub_state;
     uint32_t num_vpp_pipe;
-    /* decoder: src the bitstream, dst NV12; encoder: src NV12 (raw), dst the bitstream */
+    /* decoder: src the bitstream, dst NV12; encoder: src NV12 or P010 (raw), dst the bitstream */
     uint32_t src_width, src_height, dst_width, dst_height;
     uint32_t crop_left, crop_top, crop_width, crop_height;
     uint32_t enc_raw_width, enc_raw_height, enc_stride, enc_scanline;
@@ -132,6 +132,7 @@ struct qcom_iris_session {
     bool color_described;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     bool color_range_set;
+    bool enc_ten_bit;
 #endif
     struct qcom_iris_cap_value caps[QcomIrisCapMax];
     uint32_t hfi_rc_type, hfi_layer_type, hfi_layer_count;
@@ -167,8 +168,10 @@ int qcom_iris_decoder_resume(struct qcom_iris_session *);
 int qcom_iris_encoder_set_format(struct qcom_iris_session *, uint32_t width, uint32_t height, uint32_t stride, uint32_t scanline,
                                  uint32_t frame_rate);
 #ifdef QCOM_IRIS_ENABLE_ENCODER
-/* Encoder: signal explicit full-range (true, '420f') or limited-range (false, '420v') via HFI_PROP_SIGNAL_COLOR_INFO before input start. */
+/* Encoder: signal explicit full-range (true, '420f'/'xf20') or limited-range (false, '420v'/'x420') via HFI_PROP_SIGNAL_COLOR_INFO before input start. */
 int qcom_iris_encoder_set_color_range(struct qcom_iris_session *, bool full_range);
+/* Encoder: enable 10-bit P010 input (HEVC Main 10 only) before input start. */
+int qcom_iris_encoder_set_ten_bit(struct qcom_iris_session *, bool ten_bit);
 #endif
 int qcom_iris_encoder_start_input(struct qcom_iris_session *);
 int qcom_iris_encoder_start_output(struct qcom_iris_session *);
