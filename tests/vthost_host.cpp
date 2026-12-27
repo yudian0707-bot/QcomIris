@@ -1241,6 +1241,8 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         const uint64_t req = g.sendSimple(cc("esup"), uuid);
         GuestMsg rep = g.waitReply(cc("esup"), req);
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("ProfileLevel"), 12));
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("AverageBitRate"), 14));
 
         Plist p;
         const int key = p.string("UsingHardwareAcceleratedVideoEncoder");
@@ -1252,6 +1254,17 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         CHECK(vt_host_message(g.host, buf, wr.size(), nullptr, 0) == 0);
         GuestMsg rep2 = g.waitReply(cc("ecop"), req2);
         int32_t err2 = -1; CHECK(paramS32(rep2.raw.data(), uint32_t(rep2.raw.size()), cc(",err"), err2) && err2 == 0);
+
+        /* ProfileLevel ecop must succeed (err == 0) */
+        Plist pProf;
+        const int kProf = pProf.string("ProfileLevel");
+        const uint64_t reqProf = g.nextReq++;
+        Writer wrProf(buf, sizeof buf);
+        wrProf.header(cc("ecop"), FlagRequest, uuid, reqProf);
+        wrProf.plist(cc(",key"), pProf, kProf);
+        CHECK(vt_host_message(g.host, buf, wrProf.size(), nullptr, 0) == 0);
+        GuestMsg repProf = g.waitReply(cc("ecop"), reqProf);
+        int32_t errProf = -1; CHECK(paramS32(repProf.raw.data(), uint32_t(repProf.raw.size()), cc(",err"), errProf) && errProf == 0);
 
         /* Unknown ecop must return kVTPropertyNotSupportedErr (-12900) */
         Plist pBad;

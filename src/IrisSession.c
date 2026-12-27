@@ -666,8 +666,12 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
     case HFI_PROP_LINEAR_STRIDE_SCANLINE: {
         uint32_t stride, scanline;
         if (!s->encoder) {stride = s->dst_width; scanline = s->dst_height;}
-        else {stride = s->enc_stride; scanline = s->enc_scanline;}
-        uint32_t payload[2] = {stride << 16 | scanline, stride << 16 | scanline / 2};
+        else {
+            stride = s->enc_ten_bit ? (s->enc_stride / 2u) : s->enc_stride;
+            scanline = s->enc_scanline;
+        }
+        const uint32_t uv_scanlines = ALIGN_UP(scanline / 2u, 16u);
+        uint32_t payload[2] = {stride << 16 | scanline, stride << 16 | uv_scanlines};
         return property(s, type, port, HFI_PAYLOAD_64_PACKED, payload, 8);
     }
     case HFI_PROP_UBWC_STRIDE_SCANLINE:
@@ -716,10 +720,6 @@ static int config_params(struct qcom_iris_session *s, bool input)
     else if (s->encoder) {list = enc_out; n = COUNT(enc_out);}
     else {list = dec_out; n = COUNT(dec_out);}
     for (unsigned i = 0; i < n; ++i) {const int r = config_param(s, list[i], input); if (r) return r;}
-    if (input && s->encoder && s->codec == QcomIrisCodecHevc && (s->caps[QcomIrisCapBitDepth].flags & QcomIrisCapClientSet)) {
-        const int r = config_param(s, HFI_PROP_LUMA_CHROMA_BIT_DEPTH, true);
-        if (r) return r;
-    }
     return 0;
 }
 /* iris_set_properties */
