@@ -260,7 +260,7 @@ IOReturn surfaceMethod(IOUserClient *client, uint32_t selector, const uint64_t *
 // The IOSurfaceRootUserClient the process `pid` opened itself (IOSurface.framework's), retained: the one that holds the surfaces
 // the process was given by another (a frame to encode comes from the app, through XPC), which IOSurfaceRoot lets a client look
 // up only when the client knows the surface already, it is global, or the client's task made it.
-IOUserClient *processSurfaceClient(int pid) {
+IOUserClient *processSurfaceClient(int pid, IOUserClient *exclude = nullptr) {
     IOService *root = surfaceRoot();
     OSIterator *clients = root ? root->getClientIterator() : nullptr;
     if (!clients) return nullptr;
@@ -269,7 +269,8 @@ IOUserClient *processSurfaceClient(int pid) {
     IOUserClient *found = nullptr;
     while (OSObject *object = clients->getNextObject()) {
         IOUserClient *client = OSDynamicCast(IOUserClient, object);
-        OSString *creator = client ? OSDynamicCast(OSString, client->getProperty(kIOUserClientCreatorKey)) : nullptr;
+        if (!client || client == exclude) continue;
+        OSString *creator = OSDynamicCast(OSString, client->getProperty(kIOUserClientCreatorKey));
         if (creator && !strncmp(creator->getCStringNoCopy(), prefix, strlen(prefix))) {
             found = client;
             found->retain();
@@ -319,7 +320,7 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
             status = surfaceMethod(client, SurfaceLookupFromPort, &port, 1, nullptr, 0, result, LockResultBytes);
             mach_port_deallocate(get_task_ipcspace(current_task()), mach_port_name_t(port));
         } else {
-            failed(42, status);
+            if (!outStatus) failed(42, status);
         }
     } else {
         const uint64_t input = id;
@@ -344,7 +345,7 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
             failed(40, int32_t(view.planes));
             releaseSurface(client, id);
         }
-    } else if (holder || status != kIOReturnNotPermitted) {
+    } else if (holder || (status != kIOReturnNotPermitted && status != kIOReturnBadArgument)) {
         failed(41, status);
     }
     trace("lookup %u: %#x planes %u base %#llx size %#llx", id, status, view.planes, view.base, view.size);
@@ -2558,11 +2559,19 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     }
     if (!surface) {
         if (!s->surfaces) s->surfaces = openSurfaceClient(s->client->task);
-        IOReturn lookupErr = kIOReturnSuccess;
-        surface = s->surfaces && lookupSurface(s->surfaces, surfaces[0], view, nullptr, &lookupErr);
-        if (!surface && s->surfaces && lookupErr == kIOReturnNotPermitted) {
-            if (!s->holder) s->holder = processSurfaceClient(s->client->pid);
-            surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
+        if (s->surfaces) {
+            if (!s->holder) s->holder = processSurfaceClient(s->client->pid, s->surfaces);
+            IOReturn lookupErr = kIOReturnSuccess;
+            if (s->holder) surface = lookupSurface(s->surfaces, surfaces[0], view, s->holder, &lookupErr);
+            if (!surface) {
+                lookupErr = kIOReturnSuccess;
+                surface = lookupSurface(s->surfaces, surfaces[0], view, nullptr, &lookupErr);
+                if (!surface && !s->holder &&
+                    (lookupErr == kIOReturnNotPermitted || lookupErr == kIOReturnBadArgument)) {
+                    s->holder = processSurfaceClient(s->client->pid, s->surfaces);
+                    surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
+                }
+            }
         }
         if (surface) {
             if (view.format != cc("420v") && view.format != cc("420f")) {
@@ -3544,8 +3553,9 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
                 surface = s->surfaces && lookupSurface(s->surfaces, surfaces[0], view, nullptr, &lookupErr);
                 // A pool another process made (WebKit's: the task may not look it up by ID, kIOReturnNotPermitted): through the
                 // process's own client, as an efrm's frame.
-                if (!surface && s->surfaces && lookupErr == kIOReturnNotPermitted) {
-                    if (!s->holder) s->holder = processSurfaceClient(c->pid);
+                if (!surface && s->surfaces &&
+                    (lookupErr == kIOReturnNotPermitted || lookupErr == kIOReturnBadArgument)) {
+                    if (!s->holder) s->holder = processSurfaceClient(c->pid, s->surfaces);
                     surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
                 }
                 if (surface) rememberSurface(s, surfaces[0], view);
