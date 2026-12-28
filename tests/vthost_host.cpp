@@ -1428,7 +1428,8 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
     for (uint32_t y = 0; y < h / 2; ++y)
         memset(srcSurf->mem + srcSurf->plane1Off + y * srcSurf->stride, 0xCC, w);
 
-    auto sendEfrmExpect = [&](int64_t fid, uint32_t surfId, bool forceKey, int32_t expectErr) {
+    auto sendEfrmExpect = [&](int64_t fid, uint32_t surfId, bool forceKey, int32_t expectErr,
+                              const char *forceKeyName = "EncoderForceKeyframe") {
         std::vector<uint8_t> msg(48, 0);
         const uint64_t req = g.nextReq++;
         put32(msg.data(), 48); put32(msg.data() + 4, cc("vtpv"));
@@ -1444,7 +1445,7 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         appendRawPara(msg, cc(",uui"), cc("=uui"), fu, 16);
         if (forceKey) {
             Plist prp;
-            const int k = prp.string("ForceKeyFrame");
+            const int k = prp.string(forceKeyName);
             const int v = prp.boolean(true);
             const int d = prp.dict(&k, &v, 1);
             uint8_t pb[256];
@@ -1456,8 +1457,9 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         GuestMsg rep = g.waitReply(cc("efrm"), req);
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == expectErr);
     };
-    auto sendEfrm = [&](int64_t fid, uint32_t surfId, bool forceKey) {
-        sendEfrmExpect(fid, surfId, forceKey, 0);
+    auto sendEfrm = [&](int64_t fid, uint32_t surfId, bool forceKey,
+                        const char *forceKeyName = "EncoderForceKeyframe") {
+        sendEfrmExpect(fid, surfId, forceKey, 0, forceKeyName);
     };
 
     /* Frame 1: IDR */
@@ -1573,21 +1575,38 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
     }
 
     if (!isHevc) {
-        /* Frame 5: ForceKeyFrame -> HFI_PROP_REQUEST_SYNC_FRAME + keyframe Eemt (no NotSync) */
+        /* Frame 5: EncoderForceKeyframe (Apple's real kVTEncodeFrameOptionKey_ForceKeyFrame) -> HFI_PROP_REQUEST_SYNC_FRAME */
         const uint32_t eemtBase = g.eemtCount;
-        sendEfrm(5, 500, true);
+        uint32_t syncBefore = 0;
+        {
+            IOLockLock(&gDeviceLock);
+            syncBefore = gFwSessions.begin()->second.syncFrameRequests;
+            IOLockUnlock(&gDeviceLock);
+        }
+        sendEfrm(5, 500, true, "EncoderForceKeyframe");
         g.waitCondition([&] { return g.eemtCount >= eemtBase + 1; });
         CHECK(!containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("NotSync"), 7));
         {
             IOLockLock(&gDeviceLock);
-            CHECK(gFwSessions.begin()->second.syncFrameRequests >= 1);
+            CHECK(gFwSessions.begin()->second.syncFrameRequests >= syncBefore + 1);
+            syncBefore = gFwSessions.begin()->second.syncFrameRequests;
+            IOLockUnlock(&gDeviceLock);
+        }
+        /* Frame 6: Legacy ForceKeyFrame fallback + large 24 KiB bitstream -> multi-chunk Eemt (> 16 KiB) */
+        const uint32_t chunksBefore = g.eemtChunks;
+        {
+            IOLockLock(&gDeviceLock);
             gFwSessions.begin()->second.largeNextBitstream = true;
             IOLockUnlock(&gDeviceLock);
         }
-        /* Frame 6: Large 24 KiB bitstream -> multi-chunk Eemt (> 16 KiB) */
-        const uint32_t chunksBefore = g.eemtChunks;
-        sendEfrm(6, 500, false);
+        sendEfrm(6, 500, true, "ForceKeyFrame");
         g.waitCondition([&] { return g.eemtCount >= eemtBase + 2; });
+        CHECK(!containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("NotSync"), 7));
+        {
+            IOLockLock(&gDeviceLock);
+            CHECK(gFwSessions.begin()->second.syncFrameRequests >= syncBefore + 1);
+            IOLockUnlock(&gDeviceLock);
+        }
         CHECK(g.eemtChunks - chunksBefore >= 2 && g.lastEemtSbuf.size() > 24000);
 
         /* Surface cache LRU eviction test: > 50 unique surface IDs must trigger SurfaceRelease! */

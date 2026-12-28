@@ -2905,7 +2905,10 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     }
     bool forceKey = false;
     Param props;
-    if (param(m, n, cc(",prp"), props)) (void)plistDictBool(props.value, props.size, "ForceKeyFrame", forceKey);
+    if (param(m, n, cc(",prp"), props)) {
+        if (!plistDictBool(props.value, props.size, "EncoderForceKeyframe", forceKey))
+            (void)plistDictBool(props.value, props.size, "ForceKeyFrame", forceKey);
+    }
     IOLockLock(s->lock);
     if (s->frameHead - s->frameTail >= 64) {
         IOLockUnlock(s->lock);
