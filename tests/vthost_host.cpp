@@ -1425,12 +1425,21 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         const uint8_t fmt420f[9] = {0x13, 0, 0, 0, 0, '4', '2', '0', 'f'};
         CHECK(containsBytes(g.lastEpbaRaw, fmt420v, sizeof fmt420v));
         CHECK(containsBytes(g.lastEpbaRaw, fmt420f, sizeof fmt420f));
+        CHECK(!containsBytes(g.lastEpbaRaw, reinterpret_cast<const uint8_t *>("PlaneAlignment"), 14));
+        CHECK(!containsBytes(g.lastEpbaRaw, reinterpret_cast<const uint8_t *>("ExtendedPixelsBottom"), 20));
         if (isHevc) {
             const uint8_t fmtx420[9] = {0x13, 0, 0, 0, 0, 'x', '4', '2', '0'};
             const uint8_t fmtxf20[9] = {0x13, 0, 0, 0, 0, 'x', 'f', '2', '0'};
             CHECK(containsBytes(g.lastEpbaRaw, fmtx420, sizeof fmtx420));
             CHECK(containsBytes(g.lastEpbaRaw, fmtxf20, sizeof fmtxf20));
         }
+    }
+
+    /* epfr starts the hardware encoder after esta (deferred prepare) */
+    {
+        const uint64_t req = g.sendSimple(cc("epfr"), uuid);
+        GuestMsg rep = g.waitReply(cc("epfr"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
     }
 
     /* Check firmware got aligned stride/scanline + bitrate/GOP/fps/clamped-profile/B-frames=0/default limited color range */
@@ -1713,9 +1722,12 @@ static void testVtLowLatencyRateControl(GuestHarness &g, uint32_t codec) {
             CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("HEVC_Main_6_2"), 13));
             CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("HEVC_Main10_1_0"), 15));
             CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("HEVC_Main10_6_2"), 15));
+        } else {
+            CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("H264_High_4_2"), 13));
+            CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("H264_Baseline_3_2"), 17));
         }
     }
-    auto sendEset = [&](const char *k, Plist &pv, int nv) {
+    auto sendEsetExpect = [&](const char *k, Plist &pv, int nv, int32_t expectErr) {
         Plist pk;
         const int nk = pk.string(k);
         uint8_t buf[384];
@@ -1726,14 +1738,12 @@ static void testVtLowLatencyRateControl(GuestHarness &g, uint32_t codec) {
         wr.plist(cc(",val"), pv, nv);
         CHECK(vt_host_message(g.host, buf, wr.size(), nullptr, 0) == 0);
         GuestMsg rep = g.waitReply(cc("eset"), req);
-        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+        int32_t err = -99999; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == expectErr);
     };
-    { Plist pv; sendEset("EnableUserRefForFacetime", pv, pv.boolean(true)); }
-    { Plist pv; sendEset("UseLongTermReference", pv, pv.boolean(true)); }
-    { Plist pv; sendEset("NumberOfTemporalLayers", pv, pv.integer(2)); }
-    { Plist pv; sendEset("RealTime", pv, pv.boolean(true)); }
-    if (isHevc) { Plist pv; sendEset("ProfileLevel", pv, pv.string("HEVC_Main_5_1")); }
+    auto sendEset = [&](const char *k, Plist &pv, int nv) { sendEsetExpect(k, pv, nv, 0); };
 
+    /* Exact macOS 27.3 VCPRealtimeEncoder sequence: esta FIRST (must NOT start streaming yet!),
+     * then eset/emul for LLRC keys, then epfr starts streaming and locks those keys (-12901). */
     {
         uint8_t vdi[8]; put32(vdi, w); put32(vdi + 4, h);
         std::vector<uint8_t> msg(48, 0);
@@ -1744,6 +1754,33 @@ static void testVtLowLatencyRateControl(GuestHarness &g, uint32_t codec) {
         appendRawPara(msg, cc(",vdi"), cc("=dat"), vdi, 8);
         CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), nullptr, 0) == 0);
         GuestMsg rep = g.waitReply(cc("esta"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.empty() || !gFwSessions.begin()->second.outputStarted);
+        IOLockUnlock(&gDeviceLock);
+    }
+    { Plist pv; sendEset("UseLongTermReference", pv, pv.boolean(true)); }
+    { Plist pv; sendEset("EnableUserRefForFacetime", pv, pv.boolean(true)); }
+    { Plist pv; sendEset("NumberOfTemporalLayers", pv, pv.integer(2)); }
+    { Plist pv; sendEset("RealTime", pv, pv.boolean(true)); }
+    { Plist pv; sendEset("ProfileLevel", pv, pv.string(isHevc ? "HEVC_Main_5_1" : "H264_High_4_2")); }
+    {
+        Plist p;
+        const int ks[2] = {p.string("PrioritizeEncodingSpeedOverQuality"), p.string("UnknownOptionalKey")};
+        const int vs[2] = {p.boolean(true), p.boolean(true)};
+        const int d = p.dict(ks, vs, 2);
+        uint8_t buf[384];
+        const uint64_t req = g.nextReq++;
+        Writer wr(buf, sizeof buf);
+        wr.header(cc("emul"), FlagRequest, uuid, req);
+        wr.plist(cc(",pro"), p, d);
+        CHECK(vt_host_message(g.host, buf, wr.size(), nullptr, 0) == 0);
+        GuestMsg rep = g.waitReply(cc("emul"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+    }
+    {
+        const uint64_t req = g.sendSimple(cc("epfr"), uuid);
+        GuestMsg rep = g.waitReply(cc("epfr"), req);
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
     }
 
@@ -1768,6 +1805,9 @@ static void testVtLowLatencyRateControl(GuestHarness &g, uint32_t codec) {
         CHECK(fw.sawInitQpPacked == 0x07141414u);
         IOLockUnlock(&gDeviceLock);
     }
+    /* Once epfr has started streaming, structural LLRC keys must return kVTPropertyReadOnlyErr (-12901). */
+    { Plist pv; sendEsetExpect("EnableUserRefForFacetime", pv, pv.boolean(false), -12901); }
+    { Plist pv; sendEsetExpect("UseLongTermReference", pv, pv.boolean(false), -12901); }
 
     /* Aligned 1280x720 surface exercises zero-copy encoder direct input path! */
     FakeSurface *surf = createSurface(800, 875704438, w, h, false);
