@@ -692,7 +692,11 @@ static int config_param(struct qcom_iris_session *s, uint32_t type, bool input)
         uint32_t stride, scanline;
         if (!s->encoder) {stride = s->dst_width; scanline = s->dst_height;}
         else {
+#ifdef QCOM_IRIS_ENABLE_ENCODER
             stride = s->enc_ten_bit ? (s->enc_stride / 2u) : s->enc_stride;
+#else
+            stride = s->enc_stride;
+#endif
             scanline = s->enc_scanline;
         }
         const uint32_t uv_scanlines = ALIGN_UP(scanline / 2u, 16u);
