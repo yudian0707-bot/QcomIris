@@ -33,6 +33,7 @@
 #include <IOKit/IOSharedDataQueue.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <kern/thread.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -52,7 +53,7 @@ extern "C" int proc_selfpid(void);
 namespace {
 constexpr uint32_t FirstSendBytes = 0x4000;       // the framework's first request
 constexpr uint64_t MaxSendBytes = 64ull << 20;    // a message's limit (a compressed frame and its attachments)
-constexpr uint32_t QueueBytes = 256 * 1024;       // the host's messages waiting for the guest
+constexpr uint32_t QueueBytes = 4 * 1024 * 1024;  // the host's messages waiting for the guest (4 MiB holds a full 3K/4K keyframe)
 constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
 constexpr uint32_t MaxSurfaces = 5;
 constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = 8192;
@@ -131,6 +132,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     IOMemoryMap *queueMap;
     uint64_t capacity;
     IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
+    bool closing = false;
     void *host;
     static bool sendToGuest(void *transport, const uint8_t *bytes, uint32_t size);
 
@@ -150,6 +152,7 @@ OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationUserClient, IOU
 bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, void *token, UInt32 type, OSDictionary *properties) {
     if (type != 0 || !super::initWithTask(task, token, type, properties)) return false;
     owner = task;
+    closing = false;
     lock = IOLockAlloc();
     sendLock = IOLockAlloc();
     return lock && sendLock;
@@ -164,14 +167,26 @@ bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
 
 IOReturn AppleVideoToolboxParavirtualizationUserClient::clientClose() {
     vt_paravirt_closes = vt_paravirt_closes + 1;
-    void *closing = host;
+    if (sendLock) {
+        IOLockLock(sendLock);
+        closing = true;
+        IOLockWakeup(sendLock, &queue, false);
+        IOLockUnlock(sendLock);
+    }
+    void *closingHost = host;
     host = nullptr;
-    vt_host_client_close(closing);
+    vt_host_client_close(closingHost);
     if (!isInactive()) terminate();
     return kIOReturnSuccess;
 }
 
 void AppleVideoToolboxParavirtualizationUserClient::free() {
+    if (sendLock) {
+        IOLockLock(sendLock);
+        closing = true;
+        IOLockWakeup(sendLock, &queue, false);
+        IOLockUnlock(sendLock);
+    }
     if (host) { vt_host_client_close(host); host = nullptr; }
     OSSafeReleaseNULL(sendMap);
     OSSafeReleaseNULL(send);
@@ -252,8 +267,26 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
 bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport, const uint8_t *bytes, uint32_t size) {
     auto *self = static_cast<AppleVideoToolboxParavirtualizationUserClient *>(transport);
     captureMessage(bytes, size, 1);
+    bool sent = false;
+    bool haveDeadline = false;
+    AbsoluteTime deadline = 0;
     IOLockLock(self->sendLock);
-    const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
+    for (;;) {
+        if (!self->queue || self->closing) break;
+        if (self->queue->enqueue(const_cast<uint8_t *>(bytes), size)) {
+            sent = true;
+            break;
+        }
+        if (!haveDeadline) {
+            clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+            haveDeadline = true;
+        }
+        if (mach_absolute_time() >= deadline) break;
+        AbsoluteTime step = 0;
+        clock_interval_to_deadline(2, kMillisecondScale, &step);
+        if (step > deadline) step = deadline;
+        IOLockSleepDeadline(self->sendLock, &self->queue, step, THREAD_UNINT);
+    }
     IOLockUnlock(self->sendLock);
     if (sent) vt_paravirt_sent = vt_paravirt_sent + 1;
     else vt_paravirt_dropped = vt_paravirt_dropped + 1;
@@ -263,6 +296,14 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
 IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
                                                                        IOExternalMethodDispatch *, OSObject *, void *) {
     if (selector < 8) vt_paravirt_selectors[selector] = vt_paravirt_selectors[selector] + 1;
+    if (selector == 4) {
+        if (sendLock) {
+            IOLockLock(sendLock);
+            IOLockWakeup(sendLock, &queue, false);
+            IOLockUnlock(sendLock);
+        }
+        return kIOReturnSuccess;
+    }
     IOReturn result = kIOReturnUnsupported;
     IOLockLock(lock);
     switch (selector) {

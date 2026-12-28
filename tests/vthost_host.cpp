@@ -1243,6 +1243,14 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
         CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("ProfileLevel"), 12));
         CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("AverageBitRate"), 14));
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("ConstantBitRate"), 15));
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("DataRateLimits"), 14));
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("MaxFrameDelayCount"), 18));
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("MaxKeyFrameIntervalDuration"), 27));
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("AllowOpenGOP"), 12));
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("AllowTemporalCompression"), 24));
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("MaximumRealTimeFrameRate"), 24));
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("PrioritizeEncodingSpeedOverQuality"), 34));
 
         Plist p;
         const int key = p.string("UsingHardwareAcceleratedVideoEncoder");
@@ -1320,6 +1328,38 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
     };
     const bool isHevc = (codec == cc("hvc1"));
     sendEsetInt("AverageBitRate", isHevc ? 12000000 : 8000000);
+    /* DataRateLimits = [2000000, 1] (16 Mbps cap >= 12 Mbps), plus read-back and other WebRTC/UU Remote keys. */
+    {
+        Plist pk, pv;
+        const int nk = pk.string("DataRateLimits");
+        const int arrItems[2] = {pv.integer(2000000), pv.integer(1)};
+        const int nv = pv.array(arrItems, 2);
+        uint8_t buf[384];
+        const uint64_t req = g.nextReq++;
+        Writer wr(buf, sizeof buf);
+        wr.header(cc("eset"), FlagRequest, uuid, req);
+        wr.plist(cc(",key"), pk, nk);
+        wr.plist(cc(",val"), pv, nv);
+        CHECK(vt_host_message(g.host, buf, wr.size(), nullptr, 0) == 0);
+        GuestMsg rep = g.waitReply(cc("eset"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+
+        Plist pEcop;
+        const int kDrl = pEcop.string("DataRateLimits");
+        const uint64_t reqC = g.nextReq++;
+        Writer wrC(buf, sizeof buf);
+        wrC.header(cc("ecop"), FlagRequest, uuid, reqC);
+        wrC.plist(cc(",key"), pEcop, kDrl);
+        CHECK(vt_host_message(g.host, buf, wrC.size(), nullptr, 0) == 0);
+        GuestMsg repC = g.waitReply(cc("ecop"), reqC);
+        int32_t errC = -1; CHECK(paramS32(repC.raw.data(), uint32_t(repC.raw.size()), cc(",err"), errC) && errC == 0);
+    }
+    sendEsetInt("MaxKeyFrameIntervalDuration", 2);
+    sendEsetInt("MaxFrameDelayCount", 0);
+    sendEsetInt("MaximumRealTimeFrameRate", 60);
+    sendEsetBool("AllowOpenGOP", false);
+    sendEsetBool("AllowTemporalCompression", true);
+    sendEsetBool("PrioritizeEncodingSpeedOverQuality", true);
     sendEsetInt("MaxKeyFrameInterval", 60);
     sendEsetInt("ExpectedFrameRate", 60);
     /* Request AllowFrameReordering=true (and integer 1): must still force B-frames=0 to preserve invalid-DTS contract. */
