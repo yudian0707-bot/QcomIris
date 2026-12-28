@@ -1206,7 +1206,7 @@ static void testVtDecode(GuestHarness &g, uint32_t codec, uint16_t w, uint16_t h
         CHECK(fw.decodeOrder);
         if (codec == cc("av01")) {
             CHECK(fw.sawPartialBuf && !fw.sawNonComvBuf);
-            CHECK(fw.sawUbwcProp && fw.sawFilmGrainOpsc && fw.sawSuperBlockOpsc);
+            CHECK(!fw.sawUbwcProp && fw.sawFilmGrainOpsc && fw.sawSuperBlockOpsc);
             if (expectDupSeqSuppressed) CHECK(fw.lastInputBytes == frame1.size());
         } else if (codec == cc("hvc1")) {
             CHECK(fw.sawTierVal == 1);
