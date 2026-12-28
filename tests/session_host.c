@@ -234,6 +234,55 @@ static void encoder(void)
     printf("session: encoder open, format, capabilities, input and output start, dynamic bitrate, close: ok\n");
 }
 
+static void encoder_llrc(void)
+{
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    static struct qcom_iris_session s;
+    uint32_t header_id = 0, packet_id = 0;
+    count = 0;
+    qcom_iris_session_init(&s, &ops, &header_id, &packet_id, 9, true, QcomIrisCodecH264, 4);
+    assert(!qcom_iris_session_open(&s));
+    assert(!qcom_iris_encoder_set_format(&s, 1280, 720, 1280, 736, 60));
+    assert(!qcom_iris_session_set_cap(&s, QcomIrisCapStage, 1));
+    assert(!qcom_iris_session_set_cap(&s, QcomIrisCapFrameRcEnable, 0));
+    assert(!qcom_iris_session_set_cap(&s, QcomIrisCapLtrCount, 2));
+    assert(!qcom_iris_session_set_cap(&s, QcomIrisCapLayerEnable, 1));
+    assert(!qcom_iris_session_set_cap(&s, QcomIrisCapLayerTypeH264, 1));
+    assert(!qcom_iris_session_set_cap(&s, QcomIrisCapLayerCountH264, 1));
+    const unsigned before = count;
+    assert(!qcom_iris_encoder_start_input(&s));
+    const int stage = find(before, HFI_PROP_STAGE, HFI_PORT_NONE);
+    assert(stage >= 0 && sent[stage].payload0 == 1);
+    const int rc = find(before, HFI_PROP_RATE_CONTROL, HFI_PORT_BITSTREAM);
+    assert(rc >= 0 && sent[rc].payload0 == HFI_RC_OFF);
+    const int ltr = find(before, HFI_PROP_LTR_COUNT, HFI_PORT_BITSTREAM);
+    assert(ltr >= 0 && sent[ltr].payload0 == 2);
+    const int ltype = find(before, HFI_PROP_LAYER_ENCODING_TYPE, HFI_PORT_BITSTREAM);
+    const int lcnt = find(before, HFI_PROP_LAYER_COUNT, HFI_PORT_BITSTREAM);
+    assert(ltype >= 0 && sent[ltype].payload0 == HFI_HIER_P_SLIDING_WINDOW);
+    assert(lcnt >= 0 && sent[lcnt].payload0 == 2);
+    assert(find(before, HFI_PROP_QP_PACKED, HFI_PORT_BITSTREAM) >= 0);
+    /* No spurious per-frame commands during startup. */
+    assert(find(before, HFI_PROP_LTR_USE, ~0u) < 0);
+    assert(find(before, HFI_PROP_LTR_MARK, ~0u) < 0);
+    assert(find(before, HFI_PROP_REQUEST_SYNC_FRAME, ~0u) < 0);
+    assert(!qcom_iris_encoder_start_output(&s));
+    /* Dynamic QP, LTR mark & LTR use while streaming must target HFI_PORT_RAW. */
+    const unsigned dyn = count;
+    assert(!qcom_iris_session_set_cap(&s, QcomIrisCapIFrameQpH264, 31));
+    assert(count == dyn + 1 && sent[dyn].type == HFI_PROP_QP_PACKED && sent[dyn].port == HFI_PORT_RAW &&
+           sent[dyn].payload0 == 0x071f1f1fu);
+    assert(!qcom_iris_session_set_cap(&s, QcomIrisCapMarkLtr, 1));
+    assert(count == dyn + 2 && sent[dyn + 1].type == HFI_PROP_LTR_MARK && sent[dyn + 1].port == HFI_PORT_RAW &&
+           sent[dyn + 1].payload0 == 1);
+    assert(!qcom_iris_session_set_cap(&s, QcomIrisCapUseLtr, 2));
+    assert(count == dyn + 3 && sent[dyn + 2].type == HFI_PROP_LTR_USE && sent[dyn + 2].port == HFI_PORT_RAW &&
+           sent[dyn + 2].payload0 == 2);
+    assert(!qcom_iris_session_close(&s) && released == allocated);
+    printf("session: encoder LLRC (RC_OFF, Stage=1, LTR=2, HierP=2, dynamic RAW QP/LTR): ok\n");
+#endif
+}
+
 static void regressions(void)
 {
     /* 1. VP9 codec_align is 32 (1280x720 -> 1280x736). */
@@ -370,6 +419,7 @@ int main(void)
 {
     decoder();
     encoder();
+    encoder_llrc();
     regressions();
     return 0;
 }

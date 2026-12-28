@@ -35,10 +35,12 @@ enum : uint32_t {
     CidH264MinQp = 0x00990a61, CidH264MaxQp = 0x00990a62, CidH264EntropyMode = 0x00990a65,
     CidH264Level = 0x00990a67, CidH264Profile = 0x00990a6b,
     CidH264HierCoding = 0x00990a7b, CidH264HierCodingType = 0x00990a7c, CidH264HierCodingLayer = 0x00990a7d,
+    CidLtrCount = 0x009909ec, CidUseLtr = 0x009909ed, CidMarkLtr = 0x009909ee,
     CidHevcMinQp = 0x00990b58, CidHevcMaxQp = 0x00990b59, CidHevcIFrameQp = 0x00990b5a, CidHevcPFrameQp = 0x00990b5b,
     CidHevcBFrameQp = 0x00990b5c, CidHevcHierCodingType = 0x00990b5e, CidHevcHierCodingLayer = 0x00990b5f,
     CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,
     CidPrependSpsPpsToIdr = 0x00990b84, CidFrameSkipMode = 0x00990b86,
+    CidStage = 0x00991f01,
     QuantizationDefault = 0, QuantizationFullRange = 1, QuantizationLimRange = 2,
 #endif
     TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryUserPtr = 2,
@@ -553,6 +555,10 @@ bool encControlCap(const Media *m, uint32_t cid, enum qcom_iris_cap *cap) {
     case CidBFrames: *cap = QcomIrisCapBFrame; return true;
     case CidHeaderMode: *cap = QcomIrisCapHeaderMode; return true;
     case CidPrependSpsPpsToIdr: *cap = QcomIrisCapPrependSpsPpsToIdr; return true;
+    case CidLtrCount: *cap = QcomIrisCapLtrCount; return true;
+    case CidUseLtr: *cap = QcomIrisCapUseLtr; return true;
+    case CidMarkLtr: *cap = QcomIrisCapMarkLtr; return true;
+    case CidStage: *cap = QcomIrisCapStage; return true;
     case CidH264Profile: if (m->codec != QcomIrisCodecH264) return false; *cap = QcomIrisCapProfileH264; return true;
     case CidH264Level: if (m->codec != QcomIrisCodecH264) return false; *cap = QcomIrisCapLevelH264; return true;
     case CidH264EntropyMode: if (m->codec != QcomIrisCodecH264) return false; *cap = QcomIrisCapEntropyMode; return true;
@@ -592,7 +598,8 @@ int encSetControl(Media *m, uint32_t *control) {
     if (!encControlCap(m, control[0], &cap)) return Einval;
     if ((m->inputOn || m->outputOn) && !(m->iris.caps[cap].flags & QcomIrisCapDynamic)) return Ebusy;
     if (qcom_iris_session_set_cap(&m->iris, cap, int32_t(control[1]))) return Einval;
-    if ((control[0] == CidBitrateMode || control[0] == CidFrameRcEnable) && m->codecSet && !m->outputOn) encUpdateSizes(m);
+    if ((control[0] == CidBitrateMode || control[0] == CidFrameRcEnable || control[0] == CidLtrCount || control[0] == CidStage) &&
+        m->codecSet && !m->outputOn) encUpdateSizes(m);
     return 0;
 }
 int encSetParm(Media *m, uint32_t *parm) {   /* struct v4l2_streamparm: type, cap, mode, timeperframe{num, den} */

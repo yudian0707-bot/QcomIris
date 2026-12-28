@@ -84,11 +84,11 @@ static const struct cap_def enc_caps[] = {
     {QcomIrisCapPFrameMaxQpH264, 1, 51, 51, 0, 0, SetNone}, {QcomIrisCapPFrameMaxQpHevc, 1, 51, 51, 0, 0, SetNone},
     {QcomIrisCapBFrameMaxQpH264, 1, 51, 51, 0, 0, SetNone}, {QcomIrisCapBFrameMaxQpHevc, 1, 51, 51, 0, 0, SetNone},
     {QcomIrisCapIFrameQpH264, 1, 51, 20, HFI_PROP_QP_PACKED, OUT | IN | DYN, SetFrameQp},
-    {QcomIrisCapIFrameQpHevc, 1, 51, 20, HFI_PROP_QP_PACKED, OUT | IN | DYN, SetFrameQp},
+    {QcomIrisCapIFrameQpHevc, 1, 63, 20, HFI_PROP_QP_PACKED, OUT | IN | DYN, SetFrameQp},
     {QcomIrisCapPFrameQpH264, 1, 51, 20, HFI_PROP_QP_PACKED, OUT | IN | DYN, SetFrameQp},
-    {QcomIrisCapPFrameQpHevc, 1, 51, 20, HFI_PROP_QP_PACKED, OUT | IN | DYN, SetFrameQp},
+    {QcomIrisCapPFrameQpHevc, 1, 63, 20, HFI_PROP_QP_PACKED, OUT | IN | DYN, SetFrameQp},
     {QcomIrisCapBFrameQpH264, 1, 51, 20, HFI_PROP_QP_PACKED, OUT | IN | DYN, SetFrameQp},
-    {QcomIrisCapBFrameQpHevc, 1, 51, 20, HFI_PROP_QP_PACKED, OUT | IN | DYN, SetFrameQp},
+    {QcomIrisCapBFrameQpHevc, 1, 63, 20, HFI_PROP_QP_PACKED, OUT | IN | DYN, SetFrameQp},
     {QcomIrisCapInputBufHostMaxCount, 64, 256, 64, HFI_PROP_BUFFER_HOST_MAX_COUNT, IN, SetU32},
     {QcomIrisCapOutputBufHostMaxCount, 64, 256, 64, HFI_PROP_BUFFER_HOST_MAX_COUNT, OUT, SetU32},
     {QcomIrisCapRotation, 0, 270, 0, HFI_PROP_ROTATION, OUT, SetRotation},
@@ -183,7 +183,8 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     case SetU32: return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, id));
     case SetStage: {
         uint32_t mode = 2;
-        if (!s->encoder && res_is_less_than(s->src_width, s->src_height, 1280, 720)) mode = 1;
+        if (client_set(s, id)) mode = cap_value(s, id);
+        else if (!s->encoder && res_is_less_than(s->src_width, s->src_height, 1280, 720)) mode = 1;
         s->caps[id].value = mode;
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, mode);
     }
@@ -259,12 +260,26 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
         if (output_streaming(s) && s->hfi_rc_type != HFI_RC_OFF) return 0;
         const enum qcom_iris_cap i = h264(s) ? QcomIrisCapIFrameQpH264 : QcomIrisCapIFrameQpHevc;
         const enum qcom_iris_cap p = (enum qcom_iris_cap)(i + 2), b = (enum qcom_iris_cap)(i + 4);
+        const uint32_t qp_port = output_streaming(s) ? HFI_PORT_RAW : HFI_PORT_BITSTREAM;
+        uint32_t vi = cap_value(s, i), vp = cap_value(s, p), vb = cap_value(s, b);
         uint32_t enable;
-        if (s->hfi_rc_type == HFI_RC_OFF) enable = 7;
-        else enable = client_set(s, i) | client_set(s, p) << 1 | client_set(s, b) << 2;
+        if (s->hfi_rc_type == HFI_RC_OFF) {
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+            const uint32_t qp_max = (!h264(s) && s->enc_ten_bit) ? 63u : 51u;
+#else
+            const uint32_t qp_max = 51u;
+#endif
+            if (!client_set(s, p) && !client_set(s, b)) vp = vb = vi;
+            if (vi > qp_max) vi = qp_max;
+            if (vp > qp_max) vp = qp_max;
+            if (vb > qp_max) vb = qp_max;
+            enable = 7;
+        } else {
+            enable = client_set(s, i) | client_set(s, p) << 1 | client_set(s, b) << 2;
+        }
         if (!enable) return 0;
-        return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_32_PACKED,
-                            cap_value(s, i) | cap_value(s, p) << 8 | cap_value(s, b) << 16 | enable << 24);
+        return property_u32(s, c->hfi_id, qp_port, HFI_PAYLOAD_32_PACKED,
+                            vi | vp << 8 | vb << 16 | enable << 24);
     }
     case SetRotation: {
         uint32_t v;
@@ -290,7 +305,7 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     case SetLtrCountGen2: {
         const uint32_t count = cap_value(s, id);
         if (!count) return -EINVAL_;
-        if (s->hfi_rc_type == HFI_RC_CBR_VFR || s->hfi_rc_type == HFI_RC_CBR_CFR || s->hfi_rc_type == HFI_RC_OFF) {
+        if (s->hfi_rc_type == HFI_RC_CBR_VFR || s->hfi_rc_type == HFI_RC_CBR_CFR) {
             s->caps[QcomIrisCapLtrCount].value = 0;
             return -EINVAL_;
         }
@@ -298,11 +313,12 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     }
     case SetUseAndMarkLtr: {
         if (!input_streaming(s) && !output_streaming(s)) return -EINVAL_;
-        if (!cap_value(s, QcomIrisCapLtrCount) || c->value == -1) return -EINVAL_;
+        if (!client_set(s, id) || !cap_value(s, QcomIrisCapLtrCount)) return -EINVAL_;
+        if (id == QcomIrisCapUseLtr ? c->value <= 0 : c->value < 0) return -EINVAL_;
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, id));
     }
     case SetLayerType: {
-        if (s->hfi_rc_type == HFI_RC_CQ || s->hfi_rc_type == HFI_RC_OFF) return -EINVAL_;
+        if (s->hfi_rc_type == HFI_RC_CQ) return -EINVAL_;
         uint32_t type;
         if (h264(s)) {
             if (!cap_value(s, QcomIrisCapLayerEnable) || !cap_value(s, QcomIrisCapLayerCountH264)) return -EINVAL_;
@@ -353,6 +369,15 @@ static void apply_caps(struct qcom_iris_session *s)
         /* AV1-only input-port capabilities must not be sent on non-AV1 codecs (avoids clobbering HEVC HFI_PROP_TIER). */
         if ((id == QcomIrisCapTierAv1 || id == QcomIrisCapDrap || id == QcomIrisCapEnhLayerCount) &&
             s->codec != QcomIrisCodecAv1) continue;
+        /* Per-frame dynamic commands must not fire during startup apply_caps. */
+        if (id == QcomIrisCapUseLtr || id == QcomIrisCapMarkLtr || id == QcomIrisCapRequestSyncFrame) continue;
+        if (s->encoder) {
+            if (h264(s) && (id == QcomIrisCapIFrameQpHevc || id == QcomIrisCapPFrameQpHevc || id == QcomIrisCapBFrameQpHevc)) continue;
+            if (!h264(s) && (id == QcomIrisCapIFrameQpH264 || id == QcomIrisCapPFrameQpH264 || id == QcomIrisCapBFrameQpH264)) continue;
+            if (s->hfi_rc_type == HFI_RC_OFF &&
+                (id == QcomIrisCapPFrameQpH264 || id == QcomIrisCapBFrameQpH264 ||
+                 id == QcomIrisCapPFrameQpHevc || id == QcomIrisCapBFrameQpHevc)) continue;
+        }
         if (s->caps[id].valid && s->caps[id].setter) (void)apply_setter(s, (enum qcom_iris_cap)id);
     }
 }

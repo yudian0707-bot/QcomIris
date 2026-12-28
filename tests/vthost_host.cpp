@@ -242,6 +242,11 @@ struct FwSession {
     uint32_t sawMaxBFrames = 99;
     uint32_t sawSignalColorInfo = 0, signalColorInfoCount = 0;
     uint32_t sawStrideScanline = 0;
+    uint32_t sawStage = 0, sawRateControl = 99, sawLtrCount = 0;
+    uint32_t sawLayerType = 0, sawLayerCount = 0;
+    uint32_t sawInitQpPacked = 0;
+    uint32_t sawDrainCount = 0;
+    std::vector<uint32_t> frameQpRaw, frameLtrMark, frameLtrUse;
     uint32_t syncFrameRequests = 0;
     uint32_t width = 0, height = 0;
     uint32_t bitDepth = (8u << 16) | 8u;
@@ -433,6 +438,8 @@ struct qcom_iris_core *QcomIrisDeviceCore(void) { return &gCore; }
 
 int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t length, QcomIrisBuffer *b) {
     memset(b, 0, sizeof *b);
+    if (memory->prepare() != kIOReturnSuccess) return -12;
+    memory->retain();
     b->memory = memory;
     b->offset = offset;
     b->bytes = length;
@@ -443,6 +450,10 @@ int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t leng
 }
 void QcomIrisDeviceRelease(QcomIrisBuffer *b) {
     gIovaMap.erase(b->iova);
+    if (b->memory) {
+        b->memory->complete();
+        b->memory->release();
+    }
     memset(b, 0, sizeof *b);
 }
 int QcomIrisDeviceAllocateInternal(uint32_t bytes, uint64_t *device_addr, void **handle) {
@@ -597,6 +608,33 @@ static void fwHandleCmd(const void *message, uint32_t size) {
             fw.syncFrameRequests++;
             fw.nextFrameKey = true;
             break;
+        case HFI_PROP_STAGE:
+            fw.sawStage = p->payload[0];
+            break;
+        case HFI_PROP_RATE_CONTROL:
+            fw.sawRateControl = p->payload[0];
+            break;
+        case HFI_PROP_LTR_COUNT:
+            fw.sawLtrCount = p->payload[0];
+            break;
+        case HFI_PROP_LAYER_ENCODING_TYPE:
+            fw.sawLayerType = p->payload[0];
+            break;
+        case HFI_PROP_LAYER_COUNT:
+            fw.sawLayerCount = p->payload[0];
+            break;
+        case HFI_PROP_QP_PACKED:
+            if (p->port == HFI_PORT_RAW) fw.frameQpRaw.push_back(p->payload[0]);
+            else fw.sawInitQpPacked = p->payload[0];
+            break;
+        case HFI_PROP_LTR_MARK:
+            CHECK(p->port == HFI_PORT_RAW);
+            fw.frameLtrMark.push_back(p->payload[0]);
+            break;
+        case HFI_PROP_LTR_USE:
+            CHECK(p->port == HFI_PORT_RAW);
+            fw.frameLtrUse.push_back(p->payload[0]);
+            break;
         case HFI_CMD_START:
             if ((!fw.encoder && p->port == HFI_PORT_BITSTREAM) || (fw.encoder && p->port == HFI_PORT_RAW))
                 fw.inputStarted = true;
@@ -629,6 +667,7 @@ static void fwHandleCmd(const void *message, uint32_t size) {
             break;
         }
         case HFI_CMD_DRAIN: {
+            fw.sawDrainCount++;
             uint8_t msg[256];
             struct qcom_iris_hfi_writer w;
             qcom_iris_hfi_begin(&w, msg, sizeof msg, s->session_id, 1);
@@ -1220,8 +1259,8 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         Param enc;
         CHECK(param(rep.raw.data(), uint32_t(rep.raw.size()), cc(",enc"), enc));
         std::vector<uint8_t> raw(enc.value, enc.value + enc.size);
-        CHECK(containsBytes(raw, reinterpret_cast<const uint8_t *>("com.unixnu.videoencoder.iris.avc"), 32));
-        CHECK(containsBytes(raw, reinterpret_cast<const uint8_t *>("com.unixnu.videoencoder.iris.hevc"), 33));
+        CHECK(containsBytes(raw, reinterpret_cast<const uint8_t *>("com.apple.videotoolbox.videoencoder.ave.avc"), 43));
+        CHECK(containsBytes(raw, reinterpret_cast<const uint8_t *>("com.apple.videotoolbox.videoencoder.ave.hevc"), 44));
     }
 
     /* +enc */
@@ -1451,7 +1490,9 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
             uint8_t pb[256];
             const uint32_t pn = prp.write(d, pb, sizeof pb);
             CHECK(pn > 0);
-            appendRawPara(msg, cc(",prp"), cc("=pls"), pb, pn);
+            /* Real Apple VideoToolbox key is ",fpr"; fallback test exercises ",prp". */
+            const uint32_t pkey = strcmp(forceKeyName, "ForceKeyFrame") ? cc(",fpr") : cc(",prp");
+            appendRawPara(msg, pkey, cc("=pls"), pb, pn);
         }
         CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), &surfId, 1) == 0);
         GuestMsg rep = g.waitReply(cc("efrm"), req);
@@ -1625,12 +1666,202 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         const uint64_t rFin = g.sendSimple(finishFourcc, uuid);
         GuestMsg repFin = g.waitReply(finishFourcc, rFin);
         int32_t err = -1; CHECK(paramS32(repFin.raw.data(), uint32_t(repFin.raw.size()), cc(",err"), err) && err == 0);
+        {
+            IOLockLock(&gDeviceLock);
+            CHECK(gFwSessions.begin()->second.sawDrainCount == 0);
+            IOLockUnlock(&gDeviceLock);
+        }
         const uint64_t rInv = g.sendSimple(cc("einv"), uuid);
         GuestMsg repInv = g.waitReply(cc("einv"), rInv);
         CHECK(paramS32(repInv.raw.data(), uint32_t(repInv.raw.size()), cc(",err"), err) && err == 0);
         g.sendSimple(cc("-enc"), uuid);
     }
     destroyAllSurfaces();
+}
+
+/* ---- Full VtHost EnableLowLatencyRateControl test (H.264 & HEVC, per-frame ecfr, DPB, LTR, stale ref -12902) ---- */
+static void testVtLowLatencyRateControl(GuestHarness &g, uint32_t codec) {
+    g.resetStats();
+    gNextLargeEnc = false;
+    const bool isHevc = (codec == cc("hvc1"));
+    const uint32_t w = 1280, h = 720;
+
+    uint8_t uuid[16] = {};
+    put32(uuid, codec);
+    put32(uuid + 4, 0x11C0);
+
+    {
+        uint8_t buf[128];
+        const uint64_t req = g.nextReq++;
+        Writer wr(buf, sizeof buf);
+        wr.header(cc("+enc"), FlagRequest, uuid, req);
+        wr.s32(cc(",cod"), int32_t(codec));
+        CHECK(vt_host_message(g.host, buf, wr.size(), nullptr, 0) == 0);
+        GuestMsg rep = g.waitReply(cc("+enc"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+    }
+    {
+        const uint64_t req = g.sendSimple(cc("esup"), uuid);
+        GuestMsg rep = g.waitReply(cc("esup"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("EnableUserRefForFacetime"), 24));
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("UseLongTermReference"), 20));
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("NumberOfTemporalLayers"), 22));
+        CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("RealTime"), 8));
+        if (isHevc) {
+            CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("HEVC_Main_1_0"), 13));
+            CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("HEVC_Main_6_2"), 13));
+            CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("HEVC_Main10_1_0"), 15));
+            CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("HEVC_Main10_6_2"), 15));
+        }
+    }
+    auto sendEset = [&](const char *k, Plist &pv, int nv) {
+        Plist pk;
+        const int nk = pk.string(k);
+        uint8_t buf[384];
+        const uint64_t req = g.nextReq++;
+        Writer wr(buf, sizeof buf);
+        wr.header(cc("eset"), FlagRequest, uuid, req);
+        wr.plist(cc(",key"), pk, nk);
+        wr.plist(cc(",val"), pv, nv);
+        CHECK(vt_host_message(g.host, buf, wr.size(), nullptr, 0) == 0);
+        GuestMsg rep = g.waitReply(cc("eset"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+    };
+    { Plist pv; sendEset("EnableUserRefForFacetime", pv, pv.boolean(true)); }
+    { Plist pv; sendEset("UseLongTermReference", pv, pv.boolean(true)); }
+    { Plist pv; sendEset("NumberOfTemporalLayers", pv, pv.integer(2)); }
+    { Plist pv; sendEset("RealTime", pv, pv.boolean(true)); }
+    if (isHevc) { Plist pv; sendEset("ProfileLevel", pv, pv.string("HEVC_Main_5_1")); }
+
+    {
+        uint8_t vdi[8]; put32(vdi, w); put32(vdi + 4, h);
+        std::vector<uint8_t> msg(48, 0);
+        const uint64_t req = g.nextReq++;
+        put32(msg.data(), 48); put32(msg.data() + 4, cc("vtpv"));
+        put32(msg.data() + 8, cc("esta")); put32(msg.data() + 12, FlagRequest);
+        memcpy(msg.data() + 16, uuid, 16); put64(msg.data() + 32, req);
+        appendRawPara(msg, cc(",vdi"), cc("=dat"), vdi, 8);
+        CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), nullptr, 0) == 0);
+        GuestMsg rep = g.waitReply(cc("esta"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+    }
+
+    for (int tries = 0; tries < 200; ++tries) {
+        bool ready = false;
+        IOLockLock(&gDeviceLock);
+        if (gFwSessions.size() == 1 && gFwSessions.begin()->second.outputStarted) ready = true;
+        IOLockUnlock(&gDeviceLock);
+        if (ready) break;
+        IOSleep(5);
+    }
+    {
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.size() == 1);
+        const FwSession &fw = gFwSessions.begin()->second;
+        CHECK(fw.sawRateControl == HFI_RC_OFF);
+        CHECK(fw.sawStage == 1u);
+        CHECK(fw.sawLtrCount == 2u);
+        CHECK(fw.sawLayerType == HFI_HIER_P_SLIDING_WINDOW);
+        CHECK(fw.sawLayerCount == 2u);
+        CHECK(fw.sawGop == 0x7fffffffu);
+        CHECK(fw.sawInitQpPacked == 0x07141414u);
+        IOLockUnlock(&gDeviceLock);
+    }
+
+    /* Aligned 1280x720 surface exercises zero-copy encoder direct input path! */
+    FakeSurface *surf = createSurface(800, 875704438, w, h, false);
+    memset(surf->mem + surf->plane0Off, 0x55, surf->stride * h);
+    memset(surf->mem + surf->plane1Off, 0x99, surf->stride * (h / 2));
+
+    auto sendLlrcFrame = [&](int64_t fid, int64_t frameType, int64_t qp, bool markLtr,
+                             int64_t refNum, int64_t tid, int64_t poc, int32_t expectErr) {
+        std::vector<uint8_t> msg(48, 0);
+        const uint64_t req = g.nextReq++;
+        put32(msg.data(), 48); put32(msg.data() + 4, cc("vtpv"));
+        put32(msg.data() + 8, cc("efrm")); put32(msg.data() + 12, FlagRequest);
+        memcpy(msg.data() + 16, uuid, 16); put64(msg.data() + 32, req);
+        uint8_t fb[8]; put64(fb, uint64_t(fid));
+        uint8_t pts[24] = {}; put64(pts, uint64_t(fid * 1000)); put32(pts + 8, 60000); put32(pts + 12, 1);
+        uint8_t dur[24] = {}; put64(dur, 1000); put32(dur + 8, 60000); put32(dur + 12, 1);
+        uint8_t fu[16] = {}; put64(fu, uint64_t(fid));
+        appendRawPara(msg, cc(",frm"), cc("=s64"), fb, 8);
+        appendRawPara(msg, cc(",pts"), cc("=dat"), pts, 24);
+        appendRawPara(msg, cc(",dur"), cc("=dat"), dur, 24);
+        appendRawPara(msg, cc(",uui"), cc("=uui"), fu, 16);
+        Plist p;
+        int keys[10], vals[10];
+        unsigned kn = 0;
+        keys[kn] = p.string("UserFrameType"); vals[kn++] = p.integer(frameType);
+        keys[kn] = p.string("SliceQP"); vals[kn++] = p.integer(qp);
+        keys[kn] = p.string("AttachDPB"); vals[kn++] = p.boolean(true);
+        if (markLtr) { keys[kn] = p.string("MarkCurrentFrameAsLTR"); vals[kn++] = p.boolean(true); }
+        keys[kn] = p.string("TemporalID"); vals[kn++] = p.integer(tid);
+        if (isHevc) {
+            keys[kn] = p.string("POCLsb"); vals[kn++] = p.integer(poc);
+            if (poc > 0) {
+                const int sk[2] = {p.string("ShortTermRefPicSetIdx"), p.string("ShortTermRefPicSetSPSFlag")};
+                const int sv[2] = {p.integer(0), p.boolean(true)};
+                keys[kn] = p.string("RPSInfo"); vals[kn++] = p.dict(sk, sv, 2);
+            }
+        }
+        if (refNum >= 0) {
+            const int rk = p.string("ReferenceFrameNumDriver"), rv = p.integer(refNum);
+            const int rd = p.dict(&rk, &rv, 1);
+            keys[kn] = p.string("ReferenceL0"); vals[kn++] = p.array(&rd, 1);
+        }
+        uint8_t pb[1024];
+        const uint32_t pn = p.write(p.dict(keys, vals, kn), pb, sizeof pb);
+        CHECK(pn > 0);
+        appendRawPara(msg, cc(",fpr"), cc("=pls"), pb, pn);
+        uint32_t sid = 800;
+        CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), &sid, 1) == 0);
+        GuestMsg rep = g.waitReply(cc("efrm"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == expectErr);
+    };
+    auto checkPerFrameEcfr = [&](uint32_t expectCount) {
+        g.waitCondition([&] { return g.eemtCount >= expectCount; });
+        const uint64_t rFin = g.sendSimple(cc("ecfr"), uuid);
+        GuestMsg repFin = g.waitReply(cc("ecfr"), rFin);
+        int32_t err = -1; CHECK(paramS32(repFin.raw.data(), uint32_t(repFin.raw.size()), cc(",err"), err) && err == 0);
+        CHECK(g.lastEemtErr == 0);
+        CHECK(containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("DecodedPictureBuffer"), 20));
+        CHECK(containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("DPBReferenceFrames"), 18));
+        CHECK(containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("NumberOfReferenceFrames"), 23));
+        CHECK(containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("SWRCMetaData"), 12));
+        CHECK(containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("OriginalBuffer"), 14));
+        CHECK(containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("RVRABuffer"), 10));
+    };
+
+    /* 5 frames: IDR(0,markLTR0) -> P(1,ref0,markLTR1) -> P(2,ref1) -> P(3,ref0->useLTR1) -> P(4,ref3,tid1) */
+    sendLlrcFrame(10, 3, 28, true,  -1, 0, 0, 0); checkPerFrameEcfr(1);
+    sendLlrcFrame(11, 1, 31, true,   0, 0, 1, 0); checkPerFrameEcfr(2);
+    sendLlrcFrame(12, 1, 33, false,  1, 0, 2, 0); checkPerFrameEcfr(3);
+    sendLlrcFrame(13, 1, 35, false,  0, 0, 3, 0); checkPerFrameEcfr(4);
+    sendLlrcFrame(14, 1, 37, false,  3, 1, 4, 0); checkPerFrameEcfr(5);
+
+    /* Stale reference (frame 2 is gone after frame 3) -> MUST return -12902; recovery IDR -> succeeds! */
+    sendLlrcFrame(15, 1, 39, false,  2, 0, 5, -12902);
+    sendLlrcFrame(16, 3, 26, false, -1, 0, 0, 0); checkPerFrameEcfr(6);
+
+    {
+        IOLockLock(&gDeviceLock);
+        const FwSession &fw = gFwSessions.begin()->second;
+        CHECK(fw.sawDrainCount == 0);
+        CHECK(fw.frameQpRaw.size() == 6);
+        CHECK(fw.frameQpRaw[0] == 0x071c1c1cu && fw.frameQpRaw[1] == 0x071f1f1fu && fw.frameQpRaw[3] == 0x07232323u);
+        CHECK(fw.frameLtrMark.size() == 2 && fw.frameLtrMark[0] == 0 && fw.frameLtrMark[1] == 1);
+        CHECK(fw.frameLtrUse.size() == 1 && fw.frameLtrUse[0] == 1);
+        CHECK(fw.lastInputData[0] == 0x55 && fw.lastInputData[surf->stride * (h + 16)] == 0x99);
+        IOLockUnlock(&gDeviceLock);
+    }
+
+    const uint64_t rInv = g.sendSimple(cc("einv"), uuid);
+    GuestMsg repInv = g.waitReply(cc("einv"), rInv);
+    int32_t err = -1; CHECK(paramS32(repInv.raw.data(), uint32_t(repInv.raw.size()), cc(",err"), err) && err == 0);
+    g.sendSimple(cc("-enc"), uuid);
+    destroyAllSurfaces();
+    CHECK(gIovaMap.empty());
 }
 
 int main(void) {
@@ -1730,9 +1961,14 @@ int main(void) {
     testVtEncode(g, cc("avc1"), 1920, 1080, cc("efin"));
     printf("vthost: H.264 encode (encs/+enc/esup/ecop/eset/esta/efrm/ForceKeyFrame/avcC/multi-chunk Eemt/efin/LRU/einv/-enc): ok\n");
 
-    /* 3b. HEVC Encode roundtrip (1280x720, scanline=736, EPB-stripped hvcC general_level_idc, ecfr) */
+    /* 3b. HEVC Encode roundtrip (1280x720 zero-copy input, scanline=736, EPB-stripped hvcC general_level_idc, ecfr) */
     testVtEncode(g, cc("hvc1"), 1280, 720, cc("ecfr"));
-    printf("vthost: HEVC encode (encs/+enc/esup/ecop/eset/esta/efrm/EPB hvcC/Eemt/ecfr/einv/-enc): ok\n");
+    printf("vthost: HEVC encode (encs/+enc/esup/ecop/eset/esta/efrm/zero-copy/EPB hvcC/Eemt/ecfr/einv/-enc): ok\n");
+
+    /* 3b2. Low-latency rate control (H.264 & HEVC: RC_OFF, Stage=1, LTR=2, temporal layers, ,fpr, DPB, no drain on ecfr, -12902) */
+    testVtLowLatencyRateControl(g, cc("avc1"));
+    testVtLowLatencyRateControl(g, cc("hvc1"));
+    printf("vthost: Low-latency rate control (H.264 + HEVC: RC_OFF/Stage1/LTR/DPB/per-frame ecfr/-12902): ok\n");
 
     /* 3c. Concurrent decoder + encoder on separate device sinks (device 0 + device 1), no cross-talk or eviction */
     {
